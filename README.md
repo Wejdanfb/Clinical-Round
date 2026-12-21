@@ -95,6 +95,28 @@ If a required setting is missing, the service refuses to start and the Render lo
 
 ---
 
+## Deploy to Vercel + Supabase
+
+The same code also runs on Vercel (hosting, Python runtime) with a Supabase PostgreSQL database. Photos stay in the database exactly as on Render.
+
+**Supabase (database)**
+1. Create a project (Free plan). Choose a region close to your users; the Vercel function region in `vercel.json` (`fra1`, Frankfurt) should be the same or nearby.
+2. In the project, click **Connect** and copy the **Transaction pooler** connection string (port `6543`). Vercel connects over IPv4, so it must use the pooler, not the direct connection. Put your database password into the string.
+3. The app creates its tables on first start (`create_all`, which only adds missing tables). Then turn on **Row Level Security** for `rounds`, `observations`, `photos` and `auth_attempts` with no policies, so Supabase's public Data API cannot read them. The app connects as the database owner and is not affected.
+
+**Vercel (hosting)**
+1. Import the GitHub repository in Vercel. Vercel detects Flask and uses `app.py` (`app`) as the entry point; `vercel.json` sets the region, a 60-second limit and leaves tests and Render files out of the bundle.
+2. Under **Settings → Environment Variables** add `DATABASE_URL` (the pooler string), `SECRET_KEY` (a long random value), `APP_PASSWORD`, `APP_ENV=production`, `COMPLETED_ROUND_RETENTION_DAYS=7`, `INACTIVE_ROUND_DAYS=30`.
+
+What is different on Vercel (all handled in the code):
+- **Database connection:** prepared statements are switched off (`prepare_threshold=None`), which Supabase's transaction pooler requires, and each Vercel instance keeps a small connection pool (`VERCEL=1` is detected automatically).
+- **Photo uploads:** Vercel accepts at most 4.5 MB per request. The page therefore resizes photos larger than 1,600 px (the size the server keeps anyway) in the browser before uploading, with the camera orientation applied. Smaller photos are sent unchanged. The server checks and processes every photo exactly as before. A HEIC photo larger than 4 MB can only be resized by a browser that can open HEIC (Safari on iPhone, iPad and Mac); other browsers show a clear message.
+- **Word reports:** Vercel limits ordinary responses to 4.5 MB, so the report is built in memory as before and then sent as a streamed download. The page checks that every byte arrived. Reports are still never stored.
+- **Production mode** turns on automatically on Vercel (preview and production deployments), so the password is always required.
+- **Supabase Free pauses a project after 7 days without activity.** The app then shows "database unavailable"; resume the project in the Supabase dashboard. Paused projects keep their data.
+
+---
+
 ## Data retention
 
 | What | Where | Removed |
@@ -136,14 +158,15 @@ The app runs the cleanup at start-up and at most every 10 minutes while it is be
 
 To test against PostgreSQL as well, set `TEST_DATABASE_URL=postgresql://user:password@host/dbname` before running `pytest`.
 
-The suite (23 tests) covers:
+The suite (31 tests) covers:
 - production refusing to start without its secrets, and no secrets in the repository;
 - sign-in, rate limiting and CSRF;
 - rounds, observations, reordering, and stale-edit protection;
 - photo validation, orientation and metadata removal;
 - read-only completed rounds and the retention rules;
 - nothing written to disk;
-- Word output: metadata, photos, لايوجد, the wide row, template byte-integrity, long text, many pages and the repeat-header option.
+- Word output: metadata, photos, لايوجد, the wide row, template byte-integrity, long text, many pages and the repeat-header option;
+- hosting on Vercel + Supabase: production mode on Vercel, pooler-safe database settings (no prepared statements), and a streamed report larger than 4.5 MB that arrives complete.
 
 ---
 
@@ -158,6 +181,7 @@ config.py            Settings from environment variables
 manage.py            init-db / purge-expired commands
 gunicorn.conf.py     Production server settings (Render)
 render.yaml          Render Blueprint (web service + PostgreSQL)
+vercel.json          Vercel settings (region, time limit, files left out of the bundle)
 requirements.txt     Pinned dependencies
 .python-version      Python version for Render
 .env.example         Template for local settings (copy to .env - never commit .env)

@@ -472,3 +472,61 @@ def test_starts_and_recovers_when_database_unavailable(tmp_path, monkeypatch):
     c2 = Client(a2)
     assert c2.login().status_code == 200
     assert [x["id"] for x in c2.get("/api/rounds").get_json()["rounds"]] == [rid]
+
+
+# ======================================================== Vercel / Supabase migration
+def test_vercel_counts_as_production():
+    # A Vercel deployment (preview or production) must never run without the password.
+    with pytest.raises(config.ConfigError, match="DATABASE_URL"):
+        config.Settings({"VERCEL": "1"})
+    s = config.Settings({"VERCEL": "1", "DATABASE_URL": "postgres://u:p@h/d", "SECRET_KEY": "x" * 40,
+                         "APP_PASSWORD": "y" * 12})
+    assert s.production and s.secure_cookies
+
+
+def test_pooler_safe_engine_settings():
+    import models
+    for serverless in (True, False):
+        e = models.make_engine("postgresql+psycopg://u:p@localhost/d", serverless=serverless)
+        assert e.pool.size() == (1 if serverless else 3)
+        e.dispose()
+    assert models.is_serverless({"VERCEL": "1"}) and models.is_serverless({"DB_SERVERLESS": "true"})
+    assert not models.is_serverless({})
+
+
+def test_postgres_has_no_server_side_prepared_statements(app):
+    if not app.engine.url.get_backend_name().startswith("postgresql"):
+        pytest.skip("PostgreSQL only")
+    from sqlalchemy import text
+    with app.engine.connect() as c:
+        for _ in range(12):        # psycopg would normally prepare after 5 runs
+            c.execute(text("select count(*) from rounds where status = :s"), {"s": "open"})
+        assert c.execute(text("select count(*) from pg_prepared_statements")).scalar() == 0
+
+
+def test_large_report_is_streamed_complete_and_unchanged(app, client):
+    rid = new_round(client, facility="MCH test", department="ICU")
+    big = Image.new("RGB", (1600, 1200))
+    import random
+    rnd = random.Random(7)
+    big.putdata([(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256)) for _ in range(1600 * 1200)])
+    buf = io.BytesIO()
+    big.save(buf, "JPEG", quality=90)
+    noisy = buf.getvalue()                       # ~1.5 MB: hard to compress, like a busy photo
+    for i in range(4):
+        oid = add_obs(client, rid, f"observation {i}")["id"]
+        assert client.upload(oid, f"p{i}.jpg", noisy).status_code == 201
+    r = client.c.get(f"/api/rounds/{rid}/report.docx")
+    assert r.status_code == 200
+    assert r.is_streamed, "report must be a streamed response"
+    assert "Content-Length" not in r.headers
+    body = r.get_data()
+    assert int(r.headers["X-Report-Size"]) == len(body) > 4_500_000, len(body)
+    assert "C.R.MCH.ICU.OCT.26.docx" in r.headers["Content-Disposition"]
+    z = zipfile.ZipFile(io.BytesIO(body))
+    assert z.testzip() is None
+    assert len([n for n in z.namelist() if n.startswith("word/media/crg_photo_")]) == 4
+    t = zipfile.ZipFile(TEMPLATE)
+    for n in t.namelist():
+        if n not in ("word/document.xml", "word/_rels/document.xml.rels", "[Content_Types].xml"):
+            assert z.read(n) == t.read(n), n

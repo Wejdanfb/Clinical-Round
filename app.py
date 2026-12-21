@@ -55,6 +55,16 @@ class InMemoryRequest(Request):
         return io.BytesIO()
 
 
+REPORT_CHUNK = 256 * 1024
+
+
+def _chunks(data: bytes):
+    """Yield the report in 256 KB pieces (streamed response body)."""
+    view = memoryview(data)
+    for i in range(0, len(view), REPORT_CHUNK):
+        yield bytes(view[i:i + REPORT_CHUNK])
+
+
 class ApiError(Exception):
     def __init__(self, message: str, status: int = 400):
         super().__init__(message)
@@ -581,10 +591,22 @@ def create_app(settings: Settings | None = None) -> Flask:
         finally:
             for ob in rd.observations:
                 ob.photos.clear()
-        return send_file(io.BytesIO(data), as_attachment=True,
+        # The report is built completely in memory first (so any error is still
+        # returned as a normal message), then sent as a streamed response in
+        # chunks. Vercel limits ordinary (non-streamed) responses to 4.5 MB;
+        # streamed responses are not subject to that limit. Nothing is written
+        # to disk and the report is not stored.
+        resp = send_file(io.BytesIO(data), as_attachment=True,
                          download_name=report_filename(r.facility, r.department, r.round_date)[0],
                          mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                          max_age=0)
+        size = len(data)
+        resp.direct_passthrough = False
+        resp.response = _chunks(data)
+        resp.headers.pop("Content-Length", None)       # chunked transfer = streamed
+        resp.headers["X-Report-Size"] = str(size)      # lets the page check the download is complete
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     return app
 

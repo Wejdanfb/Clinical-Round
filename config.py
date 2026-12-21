@@ -51,9 +51,13 @@ class Settings:
         e = os.environ if env is None else env
         get = e.get
 
-        # Production when running on Render (RENDER=true is set by Render)
-        # or when APP_ENV=production is set explicitly.
-        self.production = (get("APP_ENV", "").lower() == "production") or (get("RENDER", "").lower() == "true")
+        # Production when running on Render (RENDER=true is set by Render),
+        # on Vercel (VERCEL=1 is set by Vercel, previews included), or when
+        # APP_ENV=production is set explicitly. Production requires the
+        # password, secret key and PostgreSQL settings below.
+        self.production = ((get("APP_ENV", "").lower() == "production")
+                           or (get("RENDER", "").lower() == "true")
+                           or (get("VERCEL", "").strip() == "1"))
 
         raw_db = get("DATABASE_URL", "").strip()
         if not raw_db:

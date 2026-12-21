@@ -32,7 +32,7 @@
   // ------------------------------------------------------------------ API
   class ApiErr extends Error { constructor(msg, status) { super(msg); this.status = status; } }
 
-  async function api(method, url, payload) {
+  async function api(method, url, payload, raw) {
     const opts = { method, headers: { "X-CSRF-Token": S.csrf }, credentials: "same-origin" };
     if (payload instanceof FormData) opts.body = payload;
     else if (payload !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(payload); }
@@ -46,6 +46,7 @@
       if (res.status === 403 && /session has expired/i.test(msg)) await refreshSession();
       throw new ApiErr(msg, res.status);
     }
+    if (raw) return res;
     const ct = res.headers.get("Content-Type") || "";
     return ct.includes("application/json") ? res.json() : res.blob();
   }
@@ -427,6 +428,92 @@
     '<text x="60" y="52" font-family="sans-serif" font-size="18" font-weight="700" fill="#152641" text-anchor="middle">HEIC</text>' +
     '<text x="60" y="74" font-family="sans-serif" font-size="11" fill="#152641" text-anchor="middle">converted on save</text></svg>');
 
+  // ---------------------------------------------------- photo size before upload
+  // The hosting platform (Vercel) accepts at most 4.5 MB per request. Photos
+  // larger than MAX_SIDE px, or files above UPLOAD_LIMIT, are resized in the
+  // browser to MAX_SIDE px on the longest side - the same size the server keeps
+  // anyway - so nothing visible is lost. The camera orientation is applied by
+  // the browser when it draws the photo. The server still checks and processes
+  // every photo exactly as before.
+  const MAX_SIDE = 1600;
+  const UPLOAD_LIMIT = 4 * 1024 * 1024;     // leaves room for the request's own overhead
+  const JPEG_QUALITY = 0.92;
+
+  function loadImage(file) {
+    return new Promise((resolve) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.decoding = "async";
+      img.onload = () => resolve({ img, url });
+      img.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
+      img.src = url;
+    });
+  }
+
+  function canvasBlob(canvas, type, quality) {
+    return new Promise((resolve) => {
+      try { canvas.toBlob((b) => resolve(b), type, quality); } catch (_) { resolve(null); }
+    });
+  }
+
+  function renamed(name, ext) {
+    const base = String(name || "photo").replace(/\.[^.\/\\]*$/, "") || "photo";
+    return `${base}.${ext}`;
+  }
+
+  // Returns { blob, name } to upload. Throws an ApiErr with a clear message if
+  // the photo is too large and this browser cannot open it to make it smaller.
+  async function prepareUpload(file, kind) {
+    const loaded = await loadImage(file);
+    if (!loaded) {
+      // e.g. a HEIC photo in a browser without HEIC support: the server converts it
+      if (file.size <= UPLOAD_LIMIT) return { blob: file, name: file.name };
+      throw new ApiErr(`“${file.name}” is ${(file.size / 1048576).toFixed(1)} MB and this browser cannot open ` +
+        "this photo format to make it smaller before uploading. Add it from an iPhone (Safari), " +
+        "or save it as JPEG first and add it again.", 413);
+    }
+    const { img, url } = loaded;
+    try {
+      const w = img.naturalWidth, h = img.naturalHeight;     // orientation already applied
+      if (!w || !h) throw new ApiErr(`“${file.name}” is damaged or cannot be opened as an image.`, 400);
+      const big = Math.max(w, h) > MAX_SIDE;
+      if (!big && file.size <= UPLOAD_LIMIT) return { blob: file, name: file.name };  // already fine: unchanged
+      const scale = Math.min(1, MAX_SIDE / Math.max(w, h));
+      const cw = Math.max(1, Math.round(w * scale)), ch = Math.max(1, Math.round(h * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = cw; canvas.height = ch;
+      const ctx = canvas.getContext("2d");
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      let out = null, ext = "jpg";
+      if (kind === "png") {
+        ctx.drawImage(img, 0, 0, cw, ch);
+        out = await canvasBlob(canvas, "image/png");
+        ext = "png";
+      }
+      if (!out || out.size > UPLOAD_LIMIT) {
+        ctx.save();
+        ctx.globalCompositeOperation = "copy";
+        ctx.fillStyle = "#ffffff";                         // transparent areas become white (as on the server)
+        ctx.fillRect(0, 0, cw, ch);
+        ctx.restore();
+        ctx.drawImage(img, 0, 0, cw, ch);
+        for (const q of [JPEG_QUALITY, 0.85, 0.75]) {
+          out = await canvasBlob(canvas, "image/jpeg", q);
+          if (out && out.size <= UPLOAD_LIMIT) break;
+        }
+        ext = "jpg";
+      }
+      canvas.width = canvas.height = 0;                    // free the canvas memory (iPhone)
+      if (!out || out.size > UPLOAD_LIMIT) {
+        throw new ApiErr(`“${file.name}” could not be made small enough to upload. Please try another copy of the photo.`, 413);
+      }
+      return { blob: out, name: renamed(file.name, ext) };
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
   $("#ed-file").addEventListener("change", async (e) => {
     const files = Array.from(e.target.files || []);
     e.target.value = "";
@@ -439,7 +526,7 @@
       let url = await decodable(f);
       if (!url && kind === "heif") url = HEIC_PLACEHOLDER;      // many browsers cannot preview HEIC
       if (!url) { errs.push(`“${f.name}” is damaged or cannot be opened as an image.`); continue; }
-      S.ed.pending.push({ id: "n" + Math.random().toString(36).slice(2), file: f, url });
+      S.ed.pending.push({ id: "n" + Math.random().toString(36).slice(2), file: f, url, kind });
     }
     S.ed.dirty = true;
     renderEditorPhotos();
@@ -518,9 +605,11 @@
       while (ed.pending.length) {
         const p = ed.pending[0];
         k += 1;
+        prog.textContent = `Preparing photo ${k}…`;
+        const up = await prepareUpload(p.file, p.kind);
         prog.textContent = `Uploading photo ${k}…`;
         const fd = new FormData();
-        fd.append("photo", p.file, p.file.name);
+        fd.append("photo", up.blob, up.name);
         const r = await api("POST", `/api/observations/${ed.id}/photos`, fd);
         ed.version = r.version;
         URL.revokeObjectURL(p.url);
@@ -548,7 +637,15 @@
     btn.disabled = true; btn.textContent = "EXPORTING…";
     clearAlert();
     try {
-      const blob = await api("GET", `/api/rounds/${S.round.round.id}/report.docx`);
+      const res = await api("GET", `/api/rounds/${S.round.round.id}/report.docx`, undefined, true);
+      let blob;
+      try { blob = await res.blob(); }
+      catch (_) { throw new ApiErr("The report download was interrupted. Please export again.", 0); }
+      // The report is streamed; make sure every byte arrived before saving it.
+      const expected = Number(res.headers.get("X-Report-Size") || 0);
+      if (expected && blob.size !== expected) {
+        throw new ApiErr("The report download was incomplete. Please export again.", 0);
+      }
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url; a.download = S.round.round.filename; a.rel = "noopener";

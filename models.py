@@ -8,6 +8,7 @@ are never stored.
 """
 from __future__ import annotations
 
+import os
 import uuid
 from datetime import date, datetime, timezone
 from typing import List, Optional
@@ -109,14 +110,35 @@ class AuthAttempt(Base):
     at: Mapped[datetime] = mapped_column(TS, default=utcnow, index=True)
 
 
-def make_engine(url: str):
+def is_serverless(env=None) -> bool:
+    """True on Vercel (VERCEL=1 is set by the platform) or when
+    DB_SERVERLESS=1 is set explicitly."""
+    e = os.environ if env is None else env
+    return any(str(e.get(k, "")).strip().lower() in ("1", "true", "yes", "on")
+               for k in ("VERCEL", "DB_SERVERLESS"))
+
+
+def make_engine(url: str, serverless: Optional[bool] = None):
     kwargs = {"pool_pre_ping": True}
     if url.startswith("sqlite"):
         kwargs["connect_args"] = {"check_same_thread": False}
     else:
-        kwargs.update(pool_size=3, max_overflow=3, pool_recycle=300,
-                      # never wait indefinitely for an unreachable database
-                      connect_args={"connect_timeout": 10})
+        connect_args = {
+            # never wait indefinitely for an unreachable database
+            "connect_timeout": 10,
+            # No server-side prepared statements: connection poolers in
+            # transaction mode (Supabase's shared pooler, port 6543, PgBouncer)
+            # do not support them. Harmless on a direct connection.
+            "prepare_threshold": None,
+        }
+        if is_serverless() if serverless is None else serverless:
+            # Serverless instances (Vercel) are short-lived and many may run at
+            # once: keep only one idle connection each and let the pooler
+            # (Supavisor) do the real pooling.
+            kwargs.update(pool_size=1, max_overflow=2, pool_recycle=60, pool_timeout=15,
+                          connect_args=connect_args)
+        else:
+            kwargs.update(pool_size=3, max_overflow=3, pool_recycle=300, connect_args=connect_args)
     engine = create_engine(url, **kwargs)
     if url.startswith("sqlite"):
         @event.listens_for(engine, "connect")
